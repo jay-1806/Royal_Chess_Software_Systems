@@ -22,6 +22,9 @@
 #include <QDir>
 #include <QStandardPaths>
 #include <QDateTime>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QNetworkInterface>
 #include <vector>
 #include <array>
 #include <memory>
@@ -355,25 +358,43 @@ public:
     Color playerColor=Color::White;
     int aiDepth=3;
     bool gameActive=false;
+    bool aiEnabled=true;
     Pos selected;
     std::vector<Pos> hints;
     std::vector<Move> cachedLegalMoves;
     std::function<void(const QString&)> onEvent;
+    std::function<void(const Move&)> onLocalMove;
 
     explicit BoardWidget(QWidget* p=nullptr):QWidget(p){
         setMinimumSize(480,480);
         setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
     }
 
-    void startGame(Color pc, int depth){
+    void startGame(Color pc, int depth, bool useAI=true){
         playerColor=pc; aiDepth=depth;
+        aiEnabled=useAI;
         board.reset(); gameActive=true;
         selected={}; hints.clear();
         update();
-        if(playerColor==Color::Black) QTimer::singleShot(300,this,&BoardWidget::doAI);
+        if(aiEnabled && playerColor==Color::Black) QTimer::singleShot(300,this,&BoardWidget::doAI);
     }
 
     void stopGame(){ gameActive=false; selected={}; hints.clear(); update(); }
+
+    bool applyRemoteMove(Pos from, Pos to){
+        if(!gameActive) return false;
+        auto legal=board.legalMoves(board.turn);
+        for(auto& m:legal){
+            if(m.from==from && m.to==to){
+                board.make(m);
+                selected={}; hints.clear(); cachedLegalMoves.clear();
+                update();
+                postMoveState();
+                return true;
+            }
+        }
+        return false;
+    }
 
 protected:
     void paintEvent(QPaintEvent*) override {
@@ -480,21 +501,10 @@ protected:
                     for(auto& m:cachedLegalMoves){
                         if(m.from==selected&&m.to==pos){
                             board.make(m);
+                            if(onLocalMove) onLocalMove(m);
                             selected={}; hints.clear(); cachedLegalMoves.clear();
                             update();
-                            // Check game over simply
-                            bool oppInCheck=board.inCheck(board.turn);
-                            auto oppMoves=board.legalMoves(board.turn);
-                            if(oppMoves.empty()){
-                                gameActive=false;
-                                QString winner=(board.turn==Color::White)?"Black":"White";
-                                if(onEvent) onEvent(oppInCheck?"checkmate:"+winner:"stalemate");
-                            } else if(oppInCheck){
-                                if(onEvent) onEvent("check");
-                                QTimer::singleShot(400,this,&BoardWidget::doAI);
-                            } else {
-                                QTimer::singleShot(400,this,&BoardWidget::doAI);
-                            }
+                            postMoveState();
                             return;
                         }
                     }
@@ -516,20 +526,11 @@ protected:
 
 private slots:
     void doAI(){
-        if(!gameActive||board.turn==playerColor) return;
+        if(!aiEnabled || !gameActive || board.turn==playerColor) return;
         Move m=bestMove(board,opp(playerColor),aiDepth);
         if(!m.from.ok()) return;
         board.make(m); update();
-        // Check if player has moves
-        bool playerInCheck=board.inCheck(playerColor);
-        auto playerMoves=board.legalMoves(playerColor);
-        if(playerMoves.empty()){
-            gameActive=false;
-            QString winner=(playerColor==Color::White)?"Black":"White";
-            if(onEvent) onEvent(playerInCheck?"checkmate:"+winner:"stalemate");
-        } else if(playerInCheck){
-            if(onEvent) onEvent("check");
-        }
+        postMoveState();
     }
 
 private:
@@ -545,6 +546,21 @@ private:
             }
         } else if(board.inCheck(board.turn)){
             if(onEvent) onEvent("check");
+        }
+    }
+
+    void postMoveState(){
+        bool sideInCheck=board.inCheck(board.turn);
+        auto sideMoves=board.legalMoves(board.turn);
+        if(sideMoves.empty()){
+            gameActive=false;
+            QString winner=(board.turn==Color::White)?"Black":"White";
+            if(onEvent) onEvent(sideInCheck?"checkmate:"+winner:"stalemate");
+            return;
+        }
+        if(sideInCheck && onEvent) onEvent("check");
+        if(aiEnabled && gameActive && board.turn!=playerColor){
+            QTimer::singleShot(400,this,&BoardWidget::doAI);
         }
     }
 
@@ -713,6 +729,14 @@ class MainWindow : public QMainWindow {
     QTimer* aiClockTimer=nullptr;
     QTimer* moveTimer=nullptr;
     QList<int> moveTimings;  // time taken per move in seconds
+    bool networkMode=false;
+    bool isHost=false;
+    QTcpServer* netServer=nullptr;
+    QTcpSocket* netSocket=nullptr;
+    QByteArray netReadBuffer;
+    QLineEdit* hostIpInput=nullptr;
+    QLineEdit* hostPortInput=nullptr;
+    QLabel* netInfoLbl=nullptr;
 
 public:
     MainWindow(){
@@ -727,6 +751,20 @@ public:
         stack->addWidget(makeHomeScreen());       // 1
         stack->addWidget(makeGameScreen());       // 2
         stack->setCurrentIndex(0);
+
+        netServer=new QTcpServer(this);
+        connect(netServer,&QTcpServer::newConnection,this,[this](){
+            if(netSocket){
+                netSocket->disconnectFromHost();
+                netSocket->deleteLater();
+                netSocket=nullptr;
+            }
+            netSocket=netServer->nextPendingConnection();
+            setupSocketSignals();
+            if(netInfoLbl) netInfoLbl->setText("Opponent connected. Starting game...");
+            sendNet({{"type","start"},{"color","black"}});
+            startNetworkGame(Color::White);
+        });
     }
 
 private:
@@ -863,13 +901,72 @@ private:
         auto* playBtn=new QPushButton("ENTER BATTLE"); playBtn->setFixedHeight(50);
         playBtn->setStyleSheet("QPushButton{background:#8B6914;color:#F5E6C8;border:2px solid #D4AF37;border-radius:8px;font-size:15px;font-family:Georgia;font-weight:bold;letter-spacing:3px;}QPushButton:hover{background:#a07c1a;}");
         connect(playBtn,&QPushButton::clicked,[=](){
+            cleanupNetwork();
+            networkMode=false;
             Color pc=whiteBtn->isChecked()?Color::White:Color::Black;
             int depth=easyBtn->isChecked()?1:hardBtn->isChecked()?4:3;
             currentDifficulty=depth; currentColorInt=(pc==Color::White)?0:1;
             startGame(pc,depth);
         });
 
-        pcl->addWidget(ct); pcl->addLayout(colorRow); pcl->addLayout(diffRow); pcl->addWidget(playBtn);
+        auto* netRow=new QHBoxLayout();
+        auto* hostBtn=new QPushButton("HOST GAME");
+        auto* joinBtn=new QPushButton("JOIN GAME");
+        hostIpInput=new QLineEdit(); hostIpInput->setPlaceholderText("Host IP (for Join)");
+        hostPortInput=new QLineEdit(); hostPortInput->setPlaceholderText("Port (45454)");
+        hostPortInput->setText("45454");
+        hostIpInput->setStyleSheet("QLineEdit{background:#160f05;color:#D4AF37;border:1px solid #8B6914;border-radius:6px;padding:0 8px;font-size:11px;font-family:Georgia;}");
+        hostPortInput->setStyleSheet("QLineEdit{background:#160f05;color:#D4AF37;border:1px solid #8B6914;border-radius:6px;padding:0 8px;font-size:11px;font-family:Georgia;max-width:100px;}");
+        QString nbtn="QPushButton{background:#2a1c0a;color:#D4AF37;border:1px solid #8B6914;border-radius:6px;padding:8px 12px;font-size:11px;font-family:Georgia;font-weight:bold;letter-spacing:1px;}QPushButton:hover{border-color:#D4AF37;}";
+        hostBtn->setStyleSheet(nbtn); joinBtn->setStyleSheet(nbtn);
+        netRow->addWidget(hostBtn); netRow->addWidget(joinBtn);
+        netRow->addWidget(hostIpInput,1); netRow->addWidget(hostPortInput);
+
+        netInfoLbl=new QLabel("For two devices on same Wi-Fi: Host on one PC, Join from the other.");
+        netInfoLbl->setWordWrap(true);
+        netInfoLbl->setStyleSheet("font-size:10px;color:#8B6914;border:none;");
+
+        connect(hostBtn,&QPushButton::clicked,[this](){
+            cleanupNetwork();
+            networkMode=true; isHost=true;
+            quint16 port=(quint16)hostPortInput->text().toUShort();
+            if(port==0) port=45454;
+            if(!netServer->listen(QHostAddress::AnyIPv4,port)){
+                if(netInfoLbl) netInfoLbl->setText("Host failed: " + netServer->errorString());
+                return;
+            }
+            QString ipStr="Unknown";
+            for(const auto& iface:QNetworkInterface::allInterfaces()){
+                if(!(iface.flags() & QNetworkInterface::IsUp) || !(iface.flags() & QNetworkInterface::IsRunning)) continue;
+                for(const auto& entry:iface.addressEntries()){
+                    auto ip=entry.ip();
+                    if(ip.protocol()==QAbstractSocket::IPv4Protocol && !ip.isLoopback()){
+                        ipStr=ip.toString();
+                        break;
+                    }
+                }
+                if(ipStr!="Unknown") break;
+            }
+            if(netInfoLbl) netInfoLbl->setText("Hosting on " + ipStr + ":" + QString::number(port) + " (waiting for player)...");
+        });
+
+        connect(joinBtn,&QPushButton::clicked,[this](){
+            QString ip=hostIpInput->text().trimmed();
+            if(ip.isEmpty()){
+                if(netInfoLbl) netInfoLbl->setText("Enter host IP first.");
+                return;
+            }
+            cleanupNetwork();
+            networkMode=true; isHost=false;
+            quint16 port=(quint16)hostPortInput->text().toUShort();
+            if(port==0) port=45454;
+            netSocket=new QTcpSocket(this);
+            setupSocketSignals();
+            if(netInfoLbl) netInfoLbl->setText("Connecting to " + ip + ":" + QString::number(port) + " ...");
+            netSocket->connectToHost(ip,port);
+        });
+
+        pcl->addWidget(ct); pcl->addLayout(colorRow); pcl->addLayout(diffRow); pcl->addWidget(playBtn); pcl->addLayout(netRow); pcl->addWidget(netInfoLbl);
         playL->addWidget(playCard);
         homePages->addWidget(playPage);
 
@@ -1104,7 +1201,7 @@ private:
         backBtn->setStyleSheet("QPushButton{background:#2a1c0a;color:#D4AF37;border:1px solid #8B6914;border-radius:5px;font-size:11px;} QPushButton:hover{border-color:#D4AF37;}");
         connect(backBtn,&QPushButton::clicked,[this](){
             int moves=(int)board->board.history.size();
-            if(board->gameActive && moves >= 2){
+            if(!networkMode && board->gameActive && moves >= 2){
                 QString oppName=currentDifficulty<=1?"Squire Bot":currentDifficulty<=3?"Knight AI":"King AI";
                 int oppElo=currentDifficulty<=1?1000:currentDifficulty<=3?1400:1800;
                 // Force ensure we have a valid profile
@@ -1123,6 +1220,7 @@ private:
             }
             board->stopGame();
             stopAllClocks();
+            if(networkMode) cleanupNetwork();
             refreshHomeData();
             stack->setCurrentIndex(1);
         });
@@ -1135,6 +1233,7 @@ private:
         undoBtn->setFixedSize(70,28);
         undoBtn->setStyleSheet("QPushButton{background:#2a1c0a;color:#D4AF37;border:1px solid #8B6914;border-radius:5px;font-size:11px;} QPushButton:hover{border-color:#D4AF37;}");
         connect(undoBtn,&QPushButton::clicked,[this](){
+            if(networkMode) return;
             if(board->board.history.size()>=2){
                 board->board.undo(board->board.history.back());
                 board->board.undo(board->board.history.back());
@@ -1178,6 +1277,15 @@ private:
 
         // Board
         board=new BoardWidget();
+        board->onLocalMove=[this](const Move& m){
+            if(networkMode){
+                sendNet({
+                    {"type","move"},
+                    {"fromR",m.from.r},{"fromC",m.from.c},
+                    {"toR",m.to.r},{"toC",m.to.c}
+                });
+            }
+        };
         board->onEvent=[this](const QString& ev){
             if(ev.startsWith("checkmate")){
                 QString winner=ev.mid(10);
@@ -1210,6 +1318,7 @@ private:
     }
 
     void startGame(Color pc, int depth){
+        networkMode=false;
         stack->setCurrentIndex(2);
         movesPlayed=0;
         stopAllClocks();
@@ -1217,7 +1326,7 @@ private:
         if(playerClockLbl){ playerClockLbl->setText(formatTime(gameTimeSecs)); playerClockLbl->setStyleSheet("font-size:20px;font-weight:bold;color:#D4AF37;font-family:'Courier New';background:#0e0b04;border:1px solid #5a3a10;border-radius:6px;padding:4px 10px;"); }
         if(aiClockLbl){ aiClockLbl->setText(formatTime(gameTimeSecs)); aiClockLbl->setStyleSheet("font-size:20px;font-weight:bold;color:#D4AF37;font-family:'Courier New';background:#0e0b04;border:1px solid #5a3a10;border-radius:6px;padding:4px 10px;"); }
         if(moveLbl) moveLbl->setText("Move time: 0s");
-        board->startGame(pc,depth);
+        board->startGame(pc,depth,true);
         // Override board onEvent to also save results
         board->onEvent=[this](const QString& ev){
             movesPlayed=(int)board->board.history.size();
@@ -1278,6 +1387,93 @@ private:
             if(cur!=lastMoveCount){ lastMoveCount=cur; switchClocks(); }
         });
         clockSwitcher->start();
+    }
+
+    void startNetworkGame(Color pc){
+        stack->setCurrentIndex(2);
+        movesPlayed=0;
+        stopAllClocks();
+        if(playerClockLbl){ playerClockLbl->setText(formatTime(gameTimeSecs)); playerClockLbl->setStyleSheet("font-size:20px;font-weight:bold;color:#D4AF37;font-family:'Courier New';background:#0e0b04;border:1px solid #5a3a10;border-radius:6px;padding:4px 10px;"); }
+        if(aiClockLbl){ aiClockLbl->setText(formatTime(gameTimeSecs)); aiClockLbl->setStyleSheet("font-size:20px;font-weight:bold;color:#D4AF37;font-family:'Courier New';background:#0e0b04;border:1px solid #5a3a10;border-radius:6px;padding:4px 10px;"); }
+        if(moveLbl) moveLbl->setText("Move time: 0s");
+        board->startGame(pc,1,false);
+        board->onEvent=[this](const QString& ev){
+            if(ev.startsWith("checkmate")){
+                QString winner=ev.mid(10);
+                statusLbl->setText("Checkmate! " + winner + " wins!");
+                QTimer::singleShot(300,[this,winner]{ QMessageBox::information(this,"Game Over","Checkmate! " + winner + " wins!"); });
+            } else if(ev=="stalemate"){
+                statusLbl->setText("Stalemate - Draw!");
+                QTimer::singleShot(300,[this]{ QMessageBox::information(this,"Draw","Stalemate!"); });
+            } else if(ev=="check"){
+                QString who=(board->board.turn==Color::White)?"White":"Black";
+                statusLbl->setText(who + " is in check!");
+            }
+        };
+        QString who=(pc==Color::White)?"White":"Black";
+        statusLbl->setText("Online game started. You play " + who + ".");
+        startClocks(gameTimeSecs);
+
+        auto* clockSwitcher=new QTimer(this);
+        clockSwitcher->setInterval(200);
+        int lastMoveCount=0;
+        connect(clockSwitcher,&QTimer::timeout,[this,clockSwitcher,lastMoveCount]() mutable {
+            if(!board->gameActive){ clockSwitcher->stop(); return; }
+            int cur=(int)board->board.history.size();
+            if(cur!=lastMoveCount){ lastMoveCount=cur; switchClocks(); }
+        });
+        clockSwitcher->start();
+    }
+
+    void sendNet(const QJsonObject& obj){
+        if(!netSocket || netSocket->state()!=QAbstractSocket::ConnectedState) return;
+        QByteArray line=QJsonDocument(obj).toJson(QJsonDocument::Compact);
+        line.append('\n');
+        netSocket->write(line);
+    }
+
+    void setupSocketSignals(){
+        if(!netSocket) return;
+        connect(netSocket,&QTcpSocket::connected,this,[this](){
+            if(netInfoLbl) netInfoLbl->setText("Connected. Waiting for host to start game...");
+        });
+        connect(netSocket,&QTcpSocket::disconnected,this,[this](){
+            if(netInfoLbl) netInfoLbl->setText("Connection closed.");
+            if(networkMode && board && board->gameActive){
+                board->stopGame();
+                stopAllClocks();
+            }
+        });
+        connect(netSocket,&QTcpSocket::readyRead,this,[this](){
+            netReadBuffer += netSocket->readAll();
+            int idx=-1;
+            while((idx=netReadBuffer.indexOf('\n'))!=-1){
+                QByteArray line=netReadBuffer.left(idx);
+                netReadBuffer.remove(0,idx+1);
+                auto doc=QJsonDocument::fromJson(line);
+                if(!doc.isObject()) continue;
+                auto obj=doc.object();
+                QString type=obj["type"].toString();
+                if(type=="start"){
+                    QString col=obj["color"].toString("black");
+                    startNetworkGame(col=="white"?Color::White:Color::Black);
+                } else if(type=="move"){
+                    Pos from{obj["fromR"].toInt(-1),obj["fromC"].toInt(-1)};
+                    Pos to{obj["toR"].toInt(-1),obj["toC"].toInt(-1)};
+                    if(board) board->applyRemoteMove(from,to);
+                }
+            }
+        });
+    }
+
+    void cleanupNetwork(){
+        netReadBuffer.clear();
+        if(netSocket){
+            netSocket->disconnectFromHost();
+            netSocket->deleteLater();
+            netSocket=nullptr;
+        }
+        if(netServer && netServer->isListening()) netServer->close();
     }
 };
 
