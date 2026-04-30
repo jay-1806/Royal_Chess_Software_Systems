@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
 
 add_executable(RoyalChess src/main.cpp)
-target_link_libraries(RoyalChess Qt6::Core Qt6::Gui Qt6::Widgets)
+target_link_libraries(RoyalChess Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network)
